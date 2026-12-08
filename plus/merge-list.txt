@@ -1,0 +1,9 @@
+# Merged onto upstream master, top to bottom, before every PixEz+ build.
+#   1409                      upstream PR number (pull/1409/head of Notsfsssf/pixez-flutter)
+#   branch:NAME               branch NAME of sub-hub/pixez-flutter
+# A merge conflict fails the build; the last release stays as it is.
+# Lines starting with # and blank lines are ignored.
+
+# Save multi-page posts in page order (upstream PR 1409, conflicts with master
+# after the Riverpod migration, so this is the PR merged onto master by hand).
+branch:fix/1114-save-order-on-master

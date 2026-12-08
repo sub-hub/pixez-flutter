@@ -1,0 +1,175 @@
+name: PixEz+ build
+
+# Builds upstream PixEz master with the items of plus/merge-list.txt merged in,
+# as a separate app (com.perol.pixez.plus, "PixEz+", teal icon), and publishes the
+# arm64 APK as a GitHub release. Runs only when upstream, a listed item or this
+# config changed since the last release.
+
+on:
+  schedule:
+    - cron: "41 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Build even if nothing changed"
+        type: boolean
+        default: false
+  push:
+    branches: [master]
+    paths:
+      - "plus/**"
+      - ".github/workflows/pixez_plus.yml"
+
+concurrency:
+  group: pixez-plus
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM: Notsfsssf/pixez-flutter
+  KEEP_RELEASES: 5
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Check out upstream master
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: master
+          fetch-depth: 0
+
+      - name: Check out PixEz+ config
+        uses: actions/checkout@v7
+        with:
+          path: _plus
+          sparse-checkout: plus
+
+      - name: Merge listed PRs and branches
+        id: merge
+        env:
+          FORK: https://github.com/${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          git config user.name "pixez-plus"
+          git config user.email "pixez-plus@localhost"
+          upstream_sha=$(git rev-parse HEAD)
+          state="upstream $upstream_sha
+          config ${{ github.sha }}"
+          merged=""
+          while read -r item; do
+            case "$item" in ""|"#"*) continue ;; esac
+            case "$item" in
+              branch:*) src="$FORK"; ref="refs/heads/${item#branch:}"; label="$item" ;;
+              *[!0-9]*) echo "::error::bad line in merge-list.txt: $item"; exit 1 ;;
+              *) src=origin; ref="pull/$item/head"; label="#$item" ;;
+            esac
+            git fetch -q "$src" "$ref"
+            sha=$(git rev-parse FETCH_HEAD)
+            if ! git merge -q --no-edit -m "PixEz+: merge $label" FETCH_HEAD; then
+              echo "::error::$label ($sha) does not merge onto upstream master $upstream_sha:"
+              git diff --name-only --diff-filter=U | sed 's/^/  /'
+              exit 1
+            fi
+            state="$state
+          $label $sha"
+            merged="$merged- $label \`$sha\`"$'\n'
+          done < _plus/plus/merge-list.txt
+          state_hash=$(printf '%s' "$state" | sha256sum | cut -c1-16)
+          echo "state_hash=$state_hash" >> "$GITHUB_OUTPUT"
+          echo "upstream_sha=$upstream_sha" >> "$GITHUB_OUTPUT"
+          { echo "merged<<EOF"; printf '%s' "${merged:-- (none)}"; echo; echo "EOF"; } >> "$GITHUB_OUTPUT"
+          last=$(gh release list -R "${{ github.repository }}" --limit 1 --json tagName --jq '.[0].tagName // ""')
+          last_hash=""
+          [ -n "$last" ] && last_hash=$(gh release view "$last" -R "${{ github.repository }}" --json body --jq .body | sed -n 's/^state: //p')
+          if [ "$state_hash" = "$last_hash" ] && [ "$FORCE" != "true" ]; then
+            echo "Nothing changed since $last (state $state_hash)"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Apply PixEz+ package id, name and icon
+        if: steps.merge.outputs.skip == 'false'
+        run: bash _plus/plus/apply.sh _plus/plus
+
+      - name: Set up Java
+        if: steps.merge.outputs.skip == 'false'
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Set up Flutter (mise.toml)
+        if: steps.merge.outputs.skip == 'false'
+        uses: jdx/mise-action@v5
+
+      - name: Set up Rust for rhttp
+        if: steps.merge.outputs.skip == 'false'
+        run: |
+          toolchain=$(sed -n 's/^channel = "\(.*\)"/\1/p' plugins/rhttp/rhttp/rust/rust-toolchain.toml)
+          rustup toolchain install "$toolchain" --profile minimal \
+            --target aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - name: Write signing config
+        if: steps.merge.outputs.skip == 'false'
+        env:
+          KEYSTORE_B64: ${{ secrets.PLUS_KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.PLUS_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.PLUS_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.PLUS_KEY_PASSWORD }}
+        run: |
+          [ -n "$KEYSTORE_B64" ] || { echo "::error::secret PLUS_KEYSTORE_B64 is not set"; exit 1; }
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/plus.jks"
+          cat > android/key.properties <<EOF
+          storeFile=$RUNNER_TEMP/plus.jks
+          storePassword=$KEYSTORE_PASSWORD
+          keyAlias=$KEY_ALIAS
+          keyPassword=$KEY_PASSWORD
+          EOF
+
+      - name: Get packages and generate code
+        if: steps.merge.outputs.skip == 'false'
+        run: |
+          flutter pub get --no-example --enforce-lockfile
+          (cd plugins/rhttp/rhttp && dart run build_runner build)
+          dart run build_runner build
+
+      - name: Build APK
+        if: steps.merge.outputs.skip == 'false'
+        run: flutter build apk --release --split-per-abi --no-pub
+
+      - name: Publish release
+        if: steps.merge.outputs.skip == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STATE: ${{ steps.merge.outputs.state_hash }}
+          UPSTREAM_SHA: ${{ steps.merge.outputs.upstream_sha }}
+          MERGED: ${{ steps.merge.outputs.merged }}
+        run: |
+          set -euo pipefail
+          apk=$(find build/app/outputs -name '*arm64-v8a*-release.apk' | head -n1)
+          [ -n "$apk" ] || { echo "::error::arm64 APK not found"; find build/app/outputs -name '*.apk'; exit 1; }
+          version=$(sed -n 's/^ *versionName = "\(.*\)"/\1/p' android/app/build.gradle.kts | tr ' ' '-')
+          short=${UPSTREAM_SHA:0:7}
+          tag="plus-$(date -u +%Y%m%d-%H%M)"
+          name="pixez-plus-${version}-${short}-arm64-v8a.apk"
+          cp "$apk" "$RUNNER_TEMP/$name"
+          notes="Upstream: https://github.com/$UPSTREAM/commit/$UPSTREAM_SHA
+
+          Merged:
+          $MERGED
+
+          state: $STATE"
+          gh release create "$tag" "$RUNNER_TEMP/$name" -R "${{ github.repository }}" \
+            --target "${{ github.sha }}" --title "PixEz+ $version ($short)" --notes "$notes" --latest
+          gh release list -R "${{ github.repository }}" --limit 100 --json tagName --jq '.[].tagName' \
+            | grep '^plus-' | tail -n +$((KEEP_RELEASES + 1)) \
+            | xargs -r -I{} gh release delete {} -R "${{ github.repository }}" --yes --cleanup-tag
